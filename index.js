@@ -3193,6 +3193,53 @@ app.post("/api/articles/:id/comments", async (req, res) => {
   }
 });
 
+// Comment likes table
+(async () => {
+  try {
+    await db.query(`CREATE TABLE IF NOT EXISTS article_comment_likes (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      comment_id INT NOT NULL,
+      user_id INT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uniq_comment_like (comment_id, user_id)
+    )`);
+  } catch (e) { console.error('Comment likes migration failed:', e.message); }
+})();
+
+// Like / unlike a comment
+app.post("/api/comments/:id/like", async (req, res) => {
+  try {
+    if (!req.session.user) {
+      return res.status(401).json({ error: "Login required" });
+    }
+    const commentId = req.params.id;
+    const userId = req.session.user.id;
+
+    const found = await db.query("SELECT id FROM article_comments WHERE id = ?", [commentId]);
+    if (!extractRows(found)[0]) return res.status(404).json({ error: "Comment not found" });
+
+    const removed = await db.query(
+      "DELETE FROM article_comment_likes WHERE comment_id = ? AND user_id = ?",
+      [commentId, userId]
+    );
+    const liked = !(removed?.affectedRows ?? removed?.[0]?.affectedRows ?? 0);
+    if (liked) {
+      await db.query(
+        "INSERT IGNORE INTO article_comment_likes (comment_id, user_id) VALUES (?, ?)",
+        [commentId, userId]
+      );
+    }
+
+    const count = await db.query(
+      "SELECT COUNT(*) AS n FROM article_comment_likes WHERE comment_id = ?", [commentId]
+    );
+    res.json({ success: true, liked, likes_count: Number(extractRows(count)[0].n) });
+  } catch (err) {
+    console.error("❌ Comment like error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Get comments for an article (with replies nested)
 app.get("/api/articles/:id/comments", async (req, res) => {
   try {
@@ -3201,13 +3248,16 @@ app.get("/api/articles/:id/comments", async (req, res) => {
     const result = await db.query(`
       SELECT c.id, c.article_id, c.parent_comment_id, c.comment, c.created_at,
              u.id as user_id, u.username,
-             fp.profile_picture_url as user_picture
+             fp.profile_picture_url as user_picture,
+             (u.flutterwave_subaccount_id LIKE 'RS\\_%') as has_payout,
+             (SELECT COUNT(*) FROM article_comment_likes l WHERE l.comment_id = c.id) as likes_count,
+             EXISTS(SELECT 1 FROM article_comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?) as liked
       FROM article_comments c
       JOIN users u ON c.user_id = u.id
       LEFT JOIN freelancer_profiles fp ON fp.user_id = u.id
       WHERE c.article_id = ?
       ORDER BY c.created_at ASC
-    `, [articleId]);
+    `, [req.session.user?.id || 0, articleId]);
 
     const allComments = extractRows(result);
 
@@ -3615,7 +3665,7 @@ if (type === 'reward' && commentId) {
         if (!creatorResult || creatorResult.length === 0) {
             return res.status(404).json({ error: "Creator not found" });
         }
-        const creator = creatorResult[0];
+        const creator = extractRows(creatorResult)[0];
 
         const hasPayout = !!creator.flutterwave_subaccount_id;
         if (hasPayout && !String(creator.flutterwave_subaccount_id).startsWith('RS_')) {
@@ -10992,8 +11042,8 @@ app.get("/api/debug/conversation-access/:conversationId", async (req, res) => {
 // Helper functions (extractRows and extractInsertId)
 const extractRows = (result) => {
   if (!result) return [];
-  if (Array.isArray(result) && result.length === 2) return result[0] || [];
-  if (Array.isArray(result)) return result;
+  // [rows, fields] shape has an array first; a plain list of 2 rows does not
+  if (Array.isArray(result)) return Array.isArray(result[0]) ? result[0] : result;
   if (result && typeof result === 'object') return [result];
   return [];
 };

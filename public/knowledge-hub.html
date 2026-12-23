@@ -15,12 +15,12 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);line-
 a{color:inherit}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 header{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:200}
-.header-content{display:flex;justify-content:space-between;align-items:center;padding:14px 20px}
-.logo-container{display:flex;align-items:center;gap:12px}
-.logo{height:40px;border-radius:8px}
-.brand-name{font-size:1.5rem;font-weight:700;color:var(--blue);letter-spacing:-.5px}
-nav ul{display:flex;list-style:none;gap:18px}
-nav a{text-decoration:none;font-weight:500;padding:8px 12px;border-radius:6px}
+.header-content{display:flex;justify-content:space-between;align-items:center;padding:8px 20px}
+.logo-container{display:flex;align-items:center;gap:8px}
+.logo{height:30px;border-radius:6px}
+.brand-name{white-space:nowrap;font-size:1.1rem;font-weight:700;color:var(--blue);letter-spacing:-.5px}
+nav ul{display:flex;list-style:none;gap:4px;font-size:.88rem}
+nav a{text-decoration:none;font-weight:500;padding:6px 9px;border-radius:6px;white-space:nowrap}
 nav a:hover{color:var(--blue);background:rgba(74,111,165,.08)}
 nav a.active{color:var(--blue);background:rgba(74,111,165,.12);font-weight:600}
 .mobile-menu-btn{display:none;background:none;border:none;font-size:1.3rem;color:var(--blue);cursor:pointer}
@@ -211,13 +211,13 @@ footer{background:#fff;padding:26px 0;border-top:1px solid var(--line);text-alig
 #payoutModal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:1100;align-items:center;justify-content:center}
 
 @media(max-width:900px){.hub-layout,.reader-wrap{grid-template-columns:1fr;gap:28px}.rail{position:static;order:-1;max-height:none;overflow:visible}}
-@media(max-width:768px){
-.mobile-menu-btn{display:flex;align-items:center;justify-content:center;width:40px;height:40px}
-.brand-name{font-size:1.1rem}.logo{height:32px}
+@media(max-width:960px){
+.mobile-menu-btn{display:flex;align-items:center;justify-content:center;width:34px;height:34px}
+.brand-name{font-size:.95rem}.logo{height:28px}
 nav{position:absolute;top:100%;left:0;right:0;background:#fff;border-top:1px solid var(--line);max-height:0;overflow:hidden;transition:max-height .3s}
 nav.active{max-height:500px;padding:8px 0}
 nav ul{flex-direction:column;gap:0}
-nav a{display:block;text-align:center;padding:14px;border-radius:0;border-bottom:1px solid var(--line)}}
+nav a{display:block;text-align:center;padding:10px;border-radius:0;border-bottom:1px solid var(--line)}}
 @media(max-width:560px){.post{grid-template-columns:1fr 92px;gap:14px}.thumb{height:76px}.post h3{font-size:1.15rem}.masthead{padding-top:32px}.engage-btn{flex:1;justify-content:center}}
 </style>
 </head>

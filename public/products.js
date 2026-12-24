@@ -1,5 +1,5 @@
 /* ============================================================
-   CORE INSIGHT — PRODUCTS PAGE JAVASCRIPT
+   CORE INSIGHT MARKET — PRODUCTS PAGE JAVASCRIPT
    products.js  =  original application logic (auth, products,
    orders, escrow, refunds, dashboard, admin) + the new feature
    set (cart, real product/seller routes, quick view, ask seller,
@@ -389,6 +389,11 @@ async function loadUser() {
 function updateHeader() {
     const hb = document.getElementById('headerAuthButtons');
     if (!hb) return;
+    // Mobile menu: show Logout when signed in, Login / Sign Up when not
+    const signedIn = !!(currentUser && currentUser.id);
+    document.querySelectorAll('.mobile-auth-row > *').forEach(el => {
+        el.hidden = el.id === 'mobileLogout' ? !signedIn : signedIn;
+    });
     if (currentUser && currentUser.id) {
         hb.innerHTML = `<span style="color:var(--text-gray);margin-right:.5rem">Welcome, ${escapeHtml(currentUser.username || currentUser.email || 'User')}</span>
                         <button id="logoutBtn" class="auth-btn">Logout</button>`;
@@ -3228,7 +3233,7 @@ window.copyShareLink = copyShareLink;
 function shareViaWhatsApp() {
     const linkElement = document.getElementById('shareLink');
     const shareUrl = encodeURIComponent(linkElement.textContent);
-    const message = encodeURIComponent("Check out this product on Core Insight Marketplace!");
+    const message = encodeURIComponent("Check out this product on Core Insight Market!");
     window.open(`https://wa.me/?text=${message}%20${shareUrl}`, '_blank');
 }
 window.shareViaWhatsApp = shareViaWhatsApp;
@@ -3243,7 +3248,7 @@ window.shareViaFacebook = shareViaFacebook;
 function shareViaTwitter() {
     const linkElement = document.getElementById('shareLink');
     const shareUrl = encodeURIComponent(linkElement.textContent);
-    const text = encodeURIComponent("Check out this product on Core Insight Marketplace!");
+    const text = encodeURIComponent("Check out this product on Core Insight Market!");
     window.open(`https://twitter.com/intent/tweet?text=${text}&url=${shareUrl}`, '_blank', 'width=600,height=400');
 }
 window.shareViaTwitter = shareViaTwitter;
@@ -3251,8 +3256,8 @@ window.shareViaTwitter = shareViaTwitter;
 function shareViaEmail() {
     const linkElement = document.getElementById('shareLink');
     const shareUrl = linkElement.textContent;
-    const subject = encodeURIComponent("Check out this product on Core Insight!");
-    const body = encodeURIComponent(`I found this great product on Core Insight Marketplace:\n\n${shareUrl}`);
+    const subject = encodeURIComponent("Check out this product on Core Insight Market!");
+    const body = encodeURIComponent(`I found this great product on Core Insight Market:\n\n${shareUrl}`);
     window.location.href = `mailto:?subject=${subject}&body=${body}`;
 }
 window.shareViaEmail = shareViaEmail;

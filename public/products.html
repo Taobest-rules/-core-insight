@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="csrf-token" content="your-csrf-token-here">
-  <title>Products | Core Insight Marketplace</title>
+  <title>Products | Core Insight Market</title>
 
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"/>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -161,6 +161,7 @@ nav a.active::after {
 }
 
 .header-actions { display: flex; gap: 10px; align-items: center; }
+nav a.mobile-only, .mobile-auth-row { display: none; }
 
 .auth-btn {
   padding: 10px 20px;
@@ -1025,7 +1026,14 @@ main {
   nav.active { display: flex; }
   nav a { padding: 14px 12px; font-size: 15px; border-bottom: 1px solid var(--hairline); }
   .mobile-menu-toggle { display: inline-flex; align-items: center; justify-content: center; }
-  header { padding: 0 16px; }
+  /* the blur trapped the dropdown inside the 70px header, so it is off on mobile */
+  header { padding: 0 16px; gap: 8px; backdrop-filter: none; background: var(--cream); }
+  nav a.mobile-only { display: block; }
+  nav a.mobile-only i { width: 22px; }
+  .mobile-auth-row [hidden] { display: none; }
+  .header-actions { margin-left: auto; }
+  .header-actions .desktop-only, #orderTrackingBtn { display: none !important; }
+  .mobile-menu-toggle { order: 3; width: 40px; height: 40px; }
   #headerAuthButtons { display: none; }
   .mobile-auth-row { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--hairline); }
   .mobile-auth-row .auth-btn { width: 100%; justify-content: center; }
@@ -1060,9 +1068,14 @@ main {
 @media (max-width: 480px) {
   .logo-icon { width: 32px; height: 32px; }
   .logo-text { font-size: 1.05rem; }
-  header { padding: 0 12px; }
+  header { padding: 0 12px; gap: 6px; }
   .grid { grid-template-columns: 1fr; }
   .icon-btn { padding: 6px !important; }
+}
+
+@media (max-width: 360px) {
+  .logo { gap: 8px; }
+  .logo-text { font-size: 0.95rem; }
 }
 
 /* ============================================================
@@ -1155,9 +1168,10 @@ main {
     <div style="display:flex;gap:12px;align-items:center">
       <div class="logo">
         <div class="logo-icon">
-          <img src="https://i.pinimg.com/736x/27/7a/12/277a1257f00946e8337c57ac43c9b700.jpg" alt="Core Insight Logo" style="width:100%;height:100%;object-fit:cover;">
+          <img src="https://i.pinimg.com/736x/27/7a/12/277a1257f00946e8337c57ac43c9b700.jpg" alt="Core Insight Market Logo" style="width:100%;height:100%;object-fit:cover;">
         </div>
-        <div class="logo-text">Core Insight Products</div>
+        <!-- بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ -->
+        <div class="logo-text">Core Insight Market</div>
       </div>
     </div>
 
@@ -1167,13 +1181,17 @@ main {
       <a href="services.html">Services</a>
       <a href="courses.html">Courses</a>
       <a href="products.html" class="active">Products</a>
+      <a href="#" id="mobileTrackOrders" class="mobile-only"><i class="fas fa-truck-fast"></i> Track orders</a>
+      <a href="/messages.html" class="mobile-only"><i class="fas fa-envelope"></i> Messages</a>
+      <a href="/profile.html" class="mobile-only"><i class="fas fa-user"></i> Profile</a>
       <div class="mobile-auth-row">
         <button id="mobileLoginOpen" class="auth-btn">Login</button>
         <a href="signup.html" class="auth-btn signup">Sign Up</a>
+        <button id="mobileLogout" class="auth-btn" hidden>Logout</button>
       </div>
     </nav>
 
-    <button class="mobile-menu-toggle" id="mobileMenuToggle"><i class="fas fa-bars"></i></button>
+    <button class="mobile-menu-toggle" id="mobileMenuToggle" aria-label="Open menu" aria-expanded="false"><i class="fas fa-bars"></i></button>
 
     <div class="header-actions">
       <!-- Order tracking shortcut -->
@@ -1195,10 +1213,10 @@ main {
         </button>
       </div>
 
-      <a href="/messages.html" class="icon-btn" title="Messages" style="text-decoration:none; display:inline-flex;">
+      <a href="/messages.html" class="icon-btn desktop-only" title="Messages" style="text-decoration:none; display:inline-flex;">
         <i class="fas fa-envelope"></i>
       </a>
-      <a href="/profile.html" class="icon-btn" title="Your profile" style="text-decoration:none; display:inline-flex;">
+      <a href="/profile.html" class="icon-btn desktop-only" title="Your profile" style="text-decoration:none; display:inline-flex;">
         <i class="fas fa-user"></i>
       </a>
       <div id="headerAuthButtons">
@@ -2264,7 +2282,7 @@ main {
   <div id="loginModal" class="modal" aria-hidden="true">
     <div class="modal-card">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <h3 style="margin:0">Login to Core Insight</h3>
+        <h3 style="margin:0">Login to Core Insight Market</h3>
         <span id="closeLogin" class="close-x">&times;</span>
       </div>
 
@@ -2483,15 +2501,32 @@ main {
    <script src="/products.js"></script>
    <script src="pod-checkout.js"></script>
    <script>
+     function setMobileMenu(open) {
+       document.getElementById('mainNav')?.classList.toggle('active', open);
+       const btn = document.getElementById('mobileMenuToggle');
+       btn?.setAttribute('aria-expanded', open);
+       btn?.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+       if (btn) btn.innerHTML = `<i class="fas ${open ? 'fa-xmark' : 'fa-bars'}"></i>`;
+     }
      document.getElementById('mobileMenuToggle')?.addEventListener('click', () => {
-       document.getElementById('mainNav')?.classList.toggle('active');
+       setMobileMenu(!document.getElementById('mainNav')?.classList.contains('active'));
+     });
+     document.getElementById('mobileTrackOrders')?.addEventListener('click', (e) => {
+       e.preventDefault();
+       e.stopPropagation(); // otherwise the panel closes again immediately
+       setMobileMenu(false);
+       document.getElementById('orderTrackingBtn')?.click();
+     });
+     document.getElementById('mobileLogout')?.addEventListener('click', () => {
+       setMobileMenu(false);
+       document.getElementById('logoutBtn')?.click();
      });
      document.getElementById('mobileLoginOpen')?.addEventListener('click', () => {
-       document.getElementById('mainNav')?.classList.remove('active');
+       setMobileMenu(false);
        document.getElementById('loginOpen')?.click();
      });
      document.querySelectorAll('#mainNav a:not(.mobile-auth-row a)').forEach(link => {
-       link.addEventListener('click', () => document.getElementById('mainNav')?.classList.remove('active'));
+       link.addEventListener('click', () => setMobileMenu(false));
      });
    </script>
 </body>

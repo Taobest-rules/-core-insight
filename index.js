@@ -293,6 +293,22 @@ app.use(session({
   }
 }));
 
+// The delivery code proves the buyer received the goods, so no API response
+// may hand it to anyone but that buyer.
+app.use((req, res, next) => {
+  const send = res.json.bind(res);
+  const strip = (v) => {
+    if (!v || typeof v !== 'object' || v instanceof Date || Buffer.isBuffer(v)) return;
+    if (v.delivery_code !== undefined && !(req.session?.user && Number(v.buyer_id) === Number(req.session.user.id))) {
+      if (v.delivery_code) v.has_delivery_code = true;
+      delete v.delivery_code;
+    }
+    Object.values(v).forEach(strip);
+  };
+  res.json = (body) => { strip(body); return send(body); };
+  next();
+});
+
 app.use(express.static("public"));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
@@ -1937,6 +1953,13 @@ app.post('/api/forgot-password', resetLimiter);
 app.post('/api/reset-password', resetLimiter);
 app.post('/api/verification/send-otp', otpLimiter);
 app.post('/api/send-complaint', otpLimiter);
+const codeLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 10,
+    skipSuccessfulRequests: true,
+    message: { error: 'Too many wrong codes. Please try again in an hour.' },
+});
+app.post(['/api/orders/:orderId/verify-delivery', '/api/orders/:orderId/verify-delivery-seller', '/api/orders/:orderId/confirm-delivery'], codeLimiter);
 
 app.get(['/product/:id', '/product/:id/*', '/seller/:id', '/seller/:id/*'], (req, res) => {
   res.sendFile(path.join(__dirname, "public", "products.html"));
@@ -5403,38 +5426,25 @@ app.get("/api/courses", async (req, res) => {
 
 // Get my courses (purchased)
 app.get("/api/my-courses", async (req, res) => {
-  if (!req.session.user) {
+  const user = req.session.user;
+  if (!user) {
     return res.status(401).json({ error: "Please login to view your courses" });
   }
 
   try {
-   const courses = await db.query(`
-  SELECT 
-    c.*, 
-    u.username as author_name,
-    u.role as user_role,
-    COALESCE(c.file_url, c.file_path) as file_path_combined,
-    COALESCE(c.thumbnail_url, c.thumbnail_path) as thumbnail_path_combined,
-    (SELECT AVG(rating) FROM course_reviews WHERE course_id = c.id) AS rating,
-    (SELECT COUNT(*) FROM course_reviews WHERE course_id = c.id) AS review_count
-  FROM courses c 
-  LEFT JOIN users u ON c.user_id = u.id 
-  ORDER BY c.created_at DESC
-`);
+    const rows = extractRows(await db.query(`
+      SELECT c.*, u.username AS author_name, u.role AS user_role
+      FROM courses c
+      JOIN user_courses uc ON uc.course_id = c.id
+      LEFT JOIN users u ON c.user_id = u.id
+      WHERE uc.user_id = ? AND uc.payment_status = 'completed'
+        AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
+      ORDER BY uc.purchased_at DESC
+    `, [user.id]));
 
-    const safeCourses = (Array.isArray(courses) ? courses : (courses[0] || [])).map(course => {
-      if (course.id && typeof course.id === 'bigint') {
-        course.id = Number(course.id);
-      }
-      if (course.user_id && typeof course.user_id === 'bigint') {
-        course.user_id = Number(course.user_id);
-      }
-      course.creator_blocked = (user && user.role === 'admin') ? !!course.creator_blocked : undefined;
-      return course;
-    });
-
-    res.json(safeCourses);
+    res.json(rows.map(c => ({ ...c, id: Number(c.id), user_id: Number(c.user_id) })));
   } catch (err) {
+    console.error("My courses error:", err);
     res.status(500).json({ error: "Error fetching your courses" });
   }
 });
@@ -5509,10 +5519,11 @@ app.get('/api/download/:courseId', async (req, res) => {
     
     const course = courses[0];
     
-    // Check access (free or purchased)
-    const isFree = course.price === 0 || course.type === 'free';
+    // Check access (free, owner, admin or purchased)
+    const isFree = isFreeCourse(course);
+    const isOwnerOrAdmin = Number(course.user_id) === Number(userId) || req.session.user.role === 'admin';
     
-    if (!isFree) {
+    if (!isFree && !isOwnerOrAdmin) {
       const purchases = await db.query(
         'SELECT * FROM user_courses WHERE course_id = ? AND user_id = ? AND payment_status = "completed"',
         [courseId, userId]
@@ -5591,6 +5602,44 @@ function sendFile(res, filePath, title) {
   });
 }
 
+// Course preview (image or short video). Returns a URL saved as preview_url.
+const previewDir = path.join(__dirname, "uploads", "course-previews");
+fs.mkdirSync(previewDir, { recursive: true });
+const previewUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, previewDir),
+    filename: (req, file, cb) =>
+      cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(file.originalname).toLowerCase()}`)
+  }),
+  limits: { fileSize: 100 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const ok = /^(image\/(jpeg|png|gif|webp)|video\/(mp4|webm|quicktime))$/.test(file.mimetype);
+    cb(ok ? null : new Error('Preview must be a JPG, PNG, GIF, WEBP, MP4, WEBM or MOV file'), ok);
+  }
+}).single('preview');
+
+app.post("/api/courses/preview-upload", (req, res) => {
+  if (!req.session.user) return res.status(401).json({ error: "Please login" });
+  previewUpload(req, res, async (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? "Preview must be under 100MB" : err.message });
+    }
+    if (!req.file) return res.status(400).json({ error: "No preview file received" });
+    try {
+      const isImage = req.file.mimetype.startsWith('image/');
+      const url = isImage
+        ? await uploadToImgbb(req.file.path, req.file.originalname)
+        : await uploadToBackblaze(req.file.path, req.file.originalname);
+      res.json({ success: true, url });
+    } catch (e) {
+      console.error('Preview upload failed:', e.message);
+      res.status(500).json({ error: "Preview upload failed: " + e.message });
+    } finally {
+      try { fs.unlinkSync(req.file.path); } catch (e) {}
+    }
+  });
+});
+
 // Course Upload (File + Thumbnail) - USING SMART UPLOAD
 app.post("/api/courses", uploadCourse, async (req, res) => {
   try {
@@ -5655,7 +5704,7 @@ if (priceNum > 0 && !(await app.locals.canSell(req.session.user))) {
     level || null,
     parseInt(page_count) || null,
     language || null,
-    preview_url || null
+    /^https?:\/\//i.test(preview_url || '') ? preview_url : null
   ]
 );
 
@@ -5722,6 +5771,27 @@ app.delete('/api/courses/:id', async (req, res) => {
   }
 });
 
+(async () => {
+  for (const sql of [
+    `CREATE TABLE IF NOT EXISTS payments (
+       id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, course_id INT NOT NULL,
+       transaction_ref VARCHAR(100), amount DECIMAL(14,2), currency VARCHAR(5),
+       status VARCHAR(20) DEFAULT 'pending', created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+    `ALTER TABLE payments ADD COLUMN transaction_ref VARCHAR(100) NULL`,
+    `ALTER TABLE payments ADD COLUMN currency VARCHAR(5) NULL`,
+    `ALTER TABLE payments ADD COLUMN transaction_id VARCHAR(60) NULL`,
+    `ALTER TABLE payments ADD COLUMN flutterwave_response TEXT NULL`,
+    `ALTER TABLE payments ADD COLUMN completed_at DATETIME NULL`,
+    `ALTER TABLE courses ADD COLUMN preview_url VARCHAR(1000) NULL`,
+    `ALTER TABLE physical_orders ADD COLUMN pod_fee_release_at DATETIME NULL`,
+    `ALTER TABLE physical_orders ADD COLUMN delivery_code_used TINYINT(1) DEFAULT 0`,
+    `ALTER TABLE physical_orders ADD COLUMN delivery_code_used_at DATETIME NULL`,
+  ]) {
+    try { await db.query(sql); }
+    catch (e) { if (!/duplicate|already exists/i.test(e.message)) console.error('Course payment migration failed:', e.message); }
+  }
+})();
+
 app.post("/api/initiate-payment", async (req, res) => {
   console.log('💳 Payment initiation request received');
   
@@ -5737,12 +5807,7 @@ app.post("/api/initiate-payment", async (req, res) => {
     }
 
     // Get course from database
-    const courses = await db.query("SELECT * FROM courses WHERE id = ?", [courseId]);
-    
-    let course = null;
-    if (courses && courses.length > 0) {
-      course = courses[0];
-    }
+    const course = extractRows(await db.query("SELECT * FROM courses WHERE id = ?", [courseId]))[0];
 
     if (!course) {
       return res.status(404).json({ error: "Course not found" });
@@ -5758,35 +5823,18 @@ app.post("/api/initiate-payment", async (req, res) => {
       return res.status(500).json({ error: "Payment system not configured." });
     }
     
-    // ✅ Get user's country from IP address
-    let userCountry = 'NG'; // Default to Nigeria
+    // Payer's country (defaults to Nigeria if it can't be detected)
+    const userCountry = (await getPayerCountry(req)) || 'NG';
     let currency = "NGN";
     let amount = priceInNGN;
-    let paymentOptions = "card, account, banktransfer, ussd, mobilemoney, qr, barter";
-    
-    try {
-      // Get client IP address
-      const userIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-      
-      // Use free IP geolocation API
-      const geoResponse = await axios.get(`http://ip-api.com/json/${userIp}`, { 
-        timeout: 3000 
-      });
-      
-      if (geoResponse.data && geoResponse.data.countryCode) {
-        userCountry = geoResponse.data.countryCode;
-        console.log(`🌍 User country detected: ${userCountry}`);
-      }
-    } catch (geoError) {
-      console.log('Could not detect country, defaulting to Nigeria');
-    }
+    let paymentOptions = "card, account, banktransfer, ussd";
     
     // ✅ Set currency based on user's country
     if (userCountry === 'NG') {
       // Nigerian users - pay in NGN with all local methods
       currency = "NGN";
       amount = priceInNGN;
-      paymentOptions = "card, account, banktransfer, ussd, mobilemoney, qr, barter";
+      paymentOptions = "card, account, banktransfer, ussd";
       console.log(`💰 Nigerian user - Paying ${amount} NGN with local payment methods`);
     } else {
       // International users - pay in USD
@@ -5824,8 +5872,8 @@ app.post("/api/initiate-payment", async (req, res) => {
         name: req.session.user.username,
       },
       customizations: {
-        title: "Core Insight Course",
-        description: course.title.substring(0, 50),
+        title: "Core Insight Market",
+        description: String(course.title || 'Course').substring(0, 50),
       },
       payment_options: paymentOptions,
       meta: {
@@ -5853,12 +5901,17 @@ app.post("/api/initiate-payment", async (req, res) => {
     if (response.data.status === "success" && response.data.data && response.data.data.link) {
       console.log(`✅ Payment link created in ${currency}`);
       
-      // Store payment record
-      await db.query(
-        `INSERT INTO payments (user_id, course_id, transaction_ref, amount, currency, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', NOW())`,
-        [req.session.user.id, courseId, transaction_ref, amount, currency]
-      );
+      // Store payment record. A problem here must not block the buyer:
+      // access is granted from the payment's own course_id / user_id.
+      try {
+        await db.query(
+          `INSERT INTO payments (user_id, course_id, transaction_ref, amount, currency, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', NOW())`,
+          [req.session.user.id, courseId, transaction_ref, amount, currency]
+        );
+      } catch (dbErr) {
+        console.error('❌ Could not save payment record:', dbErr.message);
+      }
       
       res.json({
         status: "success",
@@ -5873,8 +5926,10 @@ app.post("/api/initiate-payment", async (req, res) => {
     }
     
   } catch (err) {
-    console.error('❌ Payment error:', err.message);
-    res.status(500).json({ error: "Error initiating payment: " + err.message });
+    // Flutterwave puts the real reason in the response body
+    const reason = err.response?.data?.message || err.message;
+    console.error('❌ Payment error:', err.response?.status || '', err.response?.data || err.message);
+    res.status(500).json({ error: "Error initiating payment: " + reason });
   }
 });
 app.get('/api/debug/course-file/:courseId', async (req, res) => {
@@ -8858,62 +8913,102 @@ app.get("/api/debug/orders", async (req, res) => {
   }
 });
 
+// ============================================
+// ONE PLACE THAT MARKS A PRODUCT ORDER AS PAID
+// Always asks the payment company; never trusts the browser or a webhook body.
+// ============================================
+async function lookupGatewayPayment(reference, provider) {
+  const ref = String(reference || '').trim();
+  if (!ref) return null;
+  const get = (url, key) => axios.get(url, { headers: { Authorization: `Bearer ${key}` }, timeout: 15000 })
+    .then(r => r.data).catch(() => null);
+
+  if (provider === 'paystack') {
+    const d = await get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, process.env.PAYSTACK_SECRET_KEY);
+    const t = d && d.data;
+    if (!d || d.status !== true || t.status !== 'success') return null;
+    return { id: t.id, ref: t.reference, amount: t.amount / 100, currency: t.currency || 'NGN', meta: t.metadata || {} };
+  }
+
+  const base = 'https://api.flutterwave.com/v3/transactions';
+  const urls = /^\d+$/.test(ref)
+    ? [`${base}/${ref}/verify`]
+    : [ref, `FW_${ref}`].map(r => `${base}/verify_by_reference?tx_ref=${encodeURIComponent(r)}`);
+  for (const url of urls) {
+    const d = await get(url, process.env.FLW_SECRET_KEY);
+    const t = d && d.data;
+    if (d && d.status === 'success' && t.status === 'successful') {
+      return { id: t.id, ref: t.tx_ref, amount: Number(t.amount), currency: t.currency, meta: t.meta || {} };
+    }
+  }
+  return null;
+}
+
+async function markOrderPaid(orderId, reference, provider = 'flutterwave') {
+  const order = extractRows(await db.query(`SELECT * FROM physical_orders WHERE id = ?`, [orderId]))[0];
+  if (!order) return { ok: false, code: 404, error: "Order not found" };
+  if (order.payment_status === 'paid') return { ok: true, already: true, order };
+  if (!['pending_seller_approval', 'seller_accepted'].includes(order.order_status)) {
+    return { ok: false, code: 400, error: `This order is ${order.order_status} and can't be paid` };
+  }
+
+  const pay = await lookupGatewayPayment(reference, provider);
+  if (!pay) return { ok: false, code: 400, error: "Payment not confirmed by the payment provider" };
+
+  // It must be a payment made for THIS order
+  const bare = String(pay.ref || '').replace(/^(FW_|PS_)/, '');
+  const stored = String(order.transaction_ref || '').replace(/^(FW_|PS_)/, '');
+  const matches = (stored && bare === stored)
+    || bare.startsWith(`ORD_${order.id}_`)
+    || (pay.meta.type !== 'digital_product' && String(pay.meta.order_id) === String(order.id));
+  if (!matches) return { ok: false, code: 400, error: "That payment belongs to something else" };
+
+  // ...and for the full amount
+  let needed = Number(order.total_amount);
+  if (pay.currency !== 'USD') {
+    const rates = await getExchangeRate();
+    const rate = pay.currency === 'NGN' ? rates.USD_TO_NGN : rates.rates?.[pay.currency];
+    if (!rate) return { ok: false, code: 400, error: `Unsupported payment currency ${pay.currency}` };
+    needed = needed * rate * 0.97;   // small allowance for rate movement
+  }
+  if (!(pay.amount + 0.01 >= needed)) return { ok: false, code: 400, error: "Amount paid is less than the order total" };
+
+  const used = extractRows(await db.query(
+    `SELECT id FROM physical_orders WHERE transaction_ref = ? AND payment_status = 'paid' AND id != ? LIMIT 1`,
+    [pay.ref, order.id]))[0];
+  if (used) return { ok: false, code: 400, error: "That payment was already used" };
+
+  // payment_held_until stays NULL: the 7-day hold starts at delivery
+  const r = await db.query(
+    `UPDATE physical_orders
+     SET payment_status = 'paid', order_status = 'paid', payment_collected_at = NOW(),
+         payment_held_until = NULL, transaction_ref = ?
+     WHERE id = ? AND payment_status != 'paid'`,
+    [pay.ref, order.id]);
+  if (!affected(r)) return { ok: true, already: true, order };
+
+  const total = Number(order.total_amount).toFixed(2);
+  await createBuyerNotification(order.buyer_id, order.id, 'payment_confirmed', '✅ Payment Confirmed!',
+    `Your payment of $${total} has been confirmed. The seller will now process your order.`);
+  await createSellerNotification(order.seller_id, order.id, 'payment_received', '💰 Payment Received!',
+    `Payment of $${total} has been received for Order #${order.id}. You can now ship the product.`);
+  if (order.customer_email) {
+    sendEmail(order.customer_email, `Payment Confirmed - Order #${order.id}`,
+      `<h2>Payment confirmed</h2><p>Your payment for Order #${order.id} has been received. You will get a delivery code when it ships.</p>`
+    ).catch(() => {});
+  }
+  return { ok: true, order };
+}
+
 app.post("/api/verify-paystack-payment", async (req, res) => {
   try {
-    console.log("🔍 Verifying Paystack payment...");
-    
-    if (!req.session.user) {
-      return res.status(401).json({ error: "Please login" });
-    }
-    
-    const { reference, order_id, usd_amount } = req.body;
-    
-    if (!reference || !order_id) {
-      return res.status(400).json({ error: "Reference and order_id are required" });
-    }
-    
-    console.log(`📝 Verifying Paystack payment for order #${order_id}, reference: ${reference}`);
-    
-    // Verify with Paystack API
-    const response = await axios.get(
-      `https://api.paystack.co/transaction/verify/${reference}`,
-      {
-        headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }
-      }
-    );
-    
-    if (response.data.status === true && response.data.data.status === "success") {
-      const transaction = response.data.data;
-      const ngnAmountPaid = transaction.amount / 100;
-      
-      // Update order status
-      const [updateResult] = await db.query(
-        `UPDATE physical_orders 
-         SET payment_status = 'paid',
-             order_status = 'paid',
-             payment_collected_at = NOW(),
-             payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY),
-             transaction_ref = ?,
-             amount_paid_currency = 'NGN',
-             amount_paid = ?
-         WHERE id = ?`,
-        [reference, ngnAmountPaid, order_id]
-      );
-      
-      console.log(`✅ Order #${order_id} updated to PAID status`);
-      
-      res.json({ 
-        success: true, 
-        message: "Payment verified successfully",
-        order_id: order_id,
-        order_status: 'paid'
-      });
-    } else {
-      res.status(400).json({ 
-        success: false, 
-        message: "Payment verification failed" 
-      });
-    }
+    if (!req.session.user) return res.status(401).json({ error: "Please login" });
+    const { reference, order_id } = req.body;
+    if (!reference || !order_id) return res.status(400).json({ error: "Reference and order_id are required" });
+
+    const result = await markOrderPaid(order_id, reference, 'paystack');
+    if (!result.ok) return res.status(result.code).json({ success: false, message: result.error, error: result.error });
+    res.json({ success: true, message: "Payment verified successfully", order_id, order_status: 'paid' });
   } catch (err) {
     console.error("❌ Paystack verification error:", err);
     res.status(500).json({ error: err.message });
@@ -8921,31 +9016,19 @@ app.post("/api/verify-paystack-payment", async (req, res) => {
 });
 app.post("/api/confirm-payment", async (req, res) => {
   try {
-    const { order_id, reference, payment_method } = req.body;
-    
-    if (!order_id) {
-      return res.status(400).json({ error: "Order ID required" });
+    const user = req.session.user;
+    if (!user) return res.status(401).json({ error: "Please login" });
+    const { order_id, reference, transaction_id, payment_method } = req.body;
+    if (!order_id) return res.status(400).json({ error: "Order ID required" });
+
+    const order = extractRows(await db.query(`SELECT buyer_id, transaction_ref FROM physical_orders WHERE id = ?`, [order_id]))[0];
+    if (!order || (Number(order.buyer_id) !== Number(user.id) && user.role !== 'admin')) {
+      return res.status(404).json({ error: "Order not found" });
     }
-    
-    console.log(`💰 Confirming payment for order #${order_id} via ${payment_method || 'direct'}`);
-    
-    // Update order status
-    await db.query(
-      `UPDATE physical_orders 
-       SET payment_status = 'paid',
-           order_status = 'paid',
-           payment_collected_at = NOW(),
-           payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY),
-           transaction_ref = COALESCE(?, transaction_ref)
-       WHERE id = ? AND payment_status != 'paid'`,
-      [reference, order_id]
-    );
-    
-    res.json({ 
-      success: true, 
-      message: "Payment confirmed successfully"
-    });
-    
+    const result = await markOrderPaid(order_id, transaction_id || reference || order.transaction_ref,
+      payment_method === 'paystack' ? 'paystack' : 'flutterwave');
+    if (!result.ok) return res.status(result.code).json({ success: false, error: result.error });
+    res.json({ success: true, message: "Payment confirmed successfully" });
   } catch (err) {
     console.error("Confirm payment error:", err);
     res.status(500).json({ error: err.message });
@@ -8965,7 +9048,7 @@ app.post("/api/admin/fix-order-payment", async (req, res) => {
        SET payment_status = 'paid',
            order_status = 'paid',
            payment_collected_at = NOW(),
-           payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY)
+           payment_held_until = NULL
        WHERE id = ?`,
       [order_id]
     );
@@ -15099,7 +15182,7 @@ async function handlePhysicalProductPayment(reference) {
      SET payment_status = 'paid',
          order_status = 'paid',
          payment_collected_at = NOW(),
-         payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY),
+         payment_held_until = NULL,
          transaction_ref = ?
      WHERE transaction_ref = ? OR transaction_ref LIKE ?`,
     [reference, cleanRef, `%${cleanRef}%`]
@@ -15193,7 +15276,12 @@ app.post("/api/webhook/flutterwave", async (req, res) => {
     }
     
     if (event.event === "charge.completed" && event.data.status === "successful") {
-      const transaction = event.data;
+      let transaction = event.data;
+      if (!expectedSignature) {
+        const real = await lookupGatewayPayment(transaction.id, 'flutterwave');
+        if (!real) return res.sendStatus(200);
+        transaction = { id: real.id, tx_ref: real.ref, amount: real.amount, currency: real.currency, meta: real.meta };
+      }
       let tx_ref = transaction.tx_ref;
       const amount = transaction.amount;
       const currency = transaction.currency;
@@ -15219,10 +15307,13 @@ app.post("/api/webhook/flutterwave", async (req, res) => {
         // SUBSCRIPTION PAYMENT
         await handleFlutterwaveSubscriptionPayment(tx_ref, transaction);
       }
+      else if (tx_ref && tx_ref.startsWith('coreinsight_')) {
+        await completeCourseByReference(tx_ref);
+      }
       else if (tx_ref && tx_ref.startsWith('SVC_')) {
   await completeServiceOrderPayment(tx_ref, transaction);
 }
-      else if (tx_ref && (tx_ref.includes('ORDER_') || tx_ref.includes('FW_'))) {
+      else if (tx_ref && (tx_ref.startsWith('ORD_') || tx_ref.includes('ORDER_'))) {
         // PHYSICAL PRODUCT
         await handleFlutterwavePhysicalPayment(tx_ref, transaction);
       }
@@ -15238,6 +15329,17 @@ app.post("/api/webhook/flutterwave", async (req, res) => {
     res.sendStatus(500);
   }
 });
+// Confirms with Flutterwave (never trusts the webhook body) and unlocks the course
+async function completeCourseByReference(txRef) {
+  const r = await axios.get(
+    `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(txRef)}`,
+    { headers: { Authorization: `Bearer ${process.env.FLW_SECRET_KEY}` }, timeout: 15000 }
+  );
+  const t = r.data?.data;
+  if (r.data?.status !== 'success' || t?.status !== 'successful') return;
+  await handleFlutterwaveCoursePayment(txRef, t);
+}
+
 async function handleFlutterwaveSupportPayment(tx_ref, transaction) {
   console.log(`💛 Processing support payment: ${tx_ref}`);
   try {
@@ -15369,32 +15471,17 @@ async function handleFlutterwaveDigitalPayment(tx_ref, transaction) {
 // Helper: Handle Flutterwave Physical Payment
 async function handleFlutterwavePhysicalPayment(tx_ref, transaction) {
   console.log(`📦 Processing Flutterwave physical product payment: ${tx_ref}`);
-  
   try {
-    // Extract order ID from reference (format: ORDER_123_timestamp_random)
-    let orderId = null;
-    const orderMatch = tx_ref.match(/ORDER_(\d+)/);
-    if (orderMatch) {
-      orderId = orderMatch[1];
+    // ORD_<orderId>_... carries the id; ORDER_<time>_... is looked up by reference
+    let orderId = (tx_ref.match(/^ORD_(\d+)_/) || [])[1];
+    if (!orderId) {
+      orderId = extractRows(await db.query(
+        `SELECT id FROM physical_orders WHERE transaction_ref IN (?, ?) LIMIT 1`,
+        [tx_ref, `FW_${tx_ref}`]))[0]?.id;
     }
-    
-    if (orderId) {
-      await db.query(
-        `UPDATE physical_orders 
-         SET payment_status = 'paid',
-             order_status = 'paid',
-             payment_collected_at = NOW(),
-             payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY),
-             transaction_ref = ?,
-             flutterwave_reference = ?
-         WHERE id = ?`,
-        [tx_ref, transaction.id, orderId]
-      );
-      console.log(`✅ Physical order #${orderId} updated via Flutterwave webhook`);
-    } else {
-      console.log(`⚠️ Could not extract order ID from reference: ${tx_ref}`);
-    }
-    
+    if (!orderId) return console.log(`⚠️ No order for reference: ${tx_ref}`);
+    const result = await markOrderPaid(orderId, transaction.id || tx_ref);
+    console.log(result.ok ? `✅ Order #${orderId} paid` : `⚠️ Order #${orderId} not marked paid: ${result.error}`);
   } catch (err) {
     console.error('Error processing physical payment webhook:', err);
   }
@@ -15675,44 +15762,15 @@ app.post("/api/create-physical-order-payment", async (req, res) => {
 app.post("/api/webhooks/flutterwave", async (req, res) => {
     try {
         const event = req.body;
-        
-        console.log("📨 Flutterwave webhook received:", event.event);
-        
-        // Verify webhook signature (security)
-        const signature = req.headers['verif-hash'];
-        if (signature !== process.env.FLW_WEBHOOK_SECRET) {
+        const secret = process.env.FLW_WEBHOOK_SECRET;
+        if (secret && req.headers['verif-hash'] !== secret) {
             return res.status(401).json({ error: "Invalid signature" });
         }
-        
         if (event.event === "charge.completed" && event.data.status === "successful") {
-            const transactionRef = event.data.tx_ref;
-            const amount = event.data.amount;
-            const subaccountId = event.data.subaccount?.id;
-            
-            // Update order status
-            await db.query(
-                `UPDATE physical_orders 
-                 SET payment_status = 'paid',
-                     order_status = 'paid',
-                     payment_collected_at = NOW(),
-                     payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY)
-                 WHERE transaction_ref = ?`,
-                [transactionRef]
-            );
-            
-            // Update split status
-            await db.query(
-                `UPDATE transaction_splits 
-                 SET status = 'completed'
-                 WHERE transaction_ref = ?`,
-                [transactionRef]
-            );
-            
-            console.log(`✅ Webhook: Payment confirmed for ${transactionRef}. Split executed automatically.`);
+            // markOrderPaid re-checks the payment with Flutterwave
+            await handleFlutterwavePhysicalPayment(String(event.data.tx_ref || '').replace(/^FW_/, ''), event.data);
         }
-        
         res.sendStatus(200);
-        
     } catch (err) {
         console.error("❌ Webhook error:", err);
         res.sendStatus(500);
@@ -15746,7 +15804,7 @@ app.post("/api/webhooks/paystack", async (req, res) => {
                  SET payment_status = 'paid',
                      order_status = 'paid',
                      payment_collected_at = NOW(),
-                     payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY)
+                     payment_held_until = NULL
                  WHERE transaction_ref = ?`,
                 [transactionRef]
             );
@@ -16598,111 +16656,27 @@ app.post("/api/physical-orders/:orderId/respond", async (req, res) => {
 // ============================================
 app.get("/api/verify-physical-payment/:transaction_ref", async (req, res) => {
     try {
-        const { transaction_ref } = req.params;
-        
-        console.log(`🔍 Verifying physical payment for: ${transaction_ref}`);
-        
-        // Clean reference
-        let cleanRef = transaction_ref;
-        if (cleanRef.startsWith('FW_')) {
-            cleanRef = cleanRef.substring(3);
-        }
-        
-        // Get order
-        const orderResult = await db.query(
-            `SELECT o.*, p.title as product_name 
-             FROM physical_orders o
-             LEFT JOIN products p ON o.product_id = p.id
-             WHERE o.transaction_ref = ? OR o.id = ?`,
-            [cleanRef, cleanRef]
-        );
-        
-        if (!orderResult || orderResult.length === 0) {
-            return res.status(404).json({ error: "Order not found" });
-        }
-        
-        const order = orderResult[0];
-        
-        // Verify with Flutterwave
-        const response = await axios.get(
-            `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${transaction_ref}`,
-            {
-                headers: { Authorization: `Bearer ${process.env.FLW_SECRET_KEY}` },
-                timeout: 15000
-            }
-        );
-        
-        if (response.data.status === "success" && response.data.data.status === "successful") {
-            const transaction = response.data.data;
-            
-            // ✅ IMPORTANT: payment_held_until remains NULL (escrow starts AFTER delivery)
-            await db.query(
-                `UPDATE physical_orders 
-                 SET payment_status = 'paid',
-                     order_status = 'paid',
-                     payment_collected_at = NOW(),
-                     payment_held_until = NULL,
-                     transaction_ref = ?,
-                     flutterwave_reference = ?
-                 WHERE id = ?`,
-                [transaction_ref, transaction.id, order.id]
-            );
-            
-            console.log(`✅ Payment verified for order #${order.id}`);
-            console.log(`   Escrow status: NOT STARTED (will start after delivery confirmation)`);
-            
-            // ✅ CREATE BUYER NOTIFICATION - Payment confirmed
-            await createBuyerNotification(
-                order.buyer_id,
-                order.id,
-                'payment_confirmed',
-                '✅ Payment Confirmed!',
-                `Your payment of $${parseFloat(order.total_amount).toFixed(2)} has been confirmed. The seller will now process your order.`
-            );
-            
-            // ✅ CREATE SELLER NOTIFICATION - Payment received
-            await createSellerNotification(
-                order.seller_id,
-                order.id,
-                'payment_received',
-                '💰 Payment Received!',
-                `Payment of $${parseFloat(order.total_amount).toFixed(2)} has been received for Order #${order.id}. Your earnings: $${parseFloat(order.seller_earnings || order.total_amount * 0.9).toFixed(2)}. You can now ship the product.`
-            );
-            
-            // Send confirmation email
-            const emailHtml = `
-                <!DOCTYPE html>
-                <html>
-                <head><title>Payment Confirmed - Core Insight</title></head>
-                <body style="font-family:Arial;background:#0a192f;color:#e6f1ff;padding:20px;">
-                    <div style="max-width:600px;margin:0 auto;background:#1e293b;border-radius:16px;padding:30px;">
-                        <h1 style="color:#10b981;">✅ Payment Confirmed!</h1>
-                        <p>Your payment has been received.</p>
-                        <p>The seller will now prepare and ship your order.</p>
-                        <p>You will receive a delivery code when your order is shipped.</p>
-                    </div>
-                </body>
-                </html>
-            `;
-            
-            await sendEmail(order.customer_email, `Payment Confirmed - Order #${order.id}`, emailHtml);
-            
-            res.json({
-                status: "success",
-                message: "Payment verified! Funds held in escrow.",
-                order_id: order.id,
-                platform_fee: order.platform_fee,
-                seller_earnings: order.seller_earnings,
-                escrow_status: "not_started",
-                next_step: "Seller will process your order and provide delivery code"
-            });
-        } else {
-            res.status(400).json({
-                status: "failed",
-                message: "Payment not completed yet"
-            });
-        }
-        
+        const ref = req.params.transaction_ref;
+        const bare = ref.replace(/^FW_/, '');
+        // Match by stored reference, by ORD_<id>_, or by a plain order number
+        const idFromRef = (bare.match(/^ORD_(\d+)_/) || bare.match(/^(\d+)$/) || [])[1] || 0;
+        const order = extractRows(await db.query(
+            `SELECT * FROM physical_orders WHERE transaction_ref IN (?, ?) OR id = ? LIMIT 1`,
+            [ref, bare, idFromRef]))[0];
+        if (!order) return res.status(404).json({ error: "Order not found" });
+
+        const result = await markOrderPaid(order.id, /^\d+$/.test(ref) ? order.transaction_ref : ref);
+        if (!result.ok) return res.status(result.code).json({ status: "failed", message: result.error });
+
+        res.json({
+            status: "success",
+            message: "Payment verified! Funds held in escrow.",
+            order_id: order.id,
+            platform_fee: order.platform_fee,
+            seller_earnings: order.seller_earnings,
+            escrow_status: "not_started",
+            next_step: "Seller will process your order and provide delivery code"
+        });
     } catch (err) {
         console.error("❌ Payment verification error:", err);
         res.status(500).json({ error: err.message });
@@ -16743,11 +16717,10 @@ app.post("/api/orders/:orderId/generate-delivery-code", async (req, res) => {
         
         // Check if already has delivery code
         if (order.delivery_code) {
-            return res.json({ 
-                success: true, 
-                delivery_code: order.delivery_code,
-                message: "Delivery code already generated"
-            });
+            sendEmail(order.buyer_email, `🔐 Your Delivery Code for Order #${orderId}`,
+                `<p>Your delivery code for Order #${orderId} is <strong>${order.delivery_code}</strong>. Give it to the seller only after you receive your package.</p>`
+            ).catch(() => {});
+            return res.json({ success: true, message: "Delivery code re-sent to the customer" });
         }
         
         // Generate a random 6-digit code
@@ -16879,29 +16852,31 @@ app.post("/api/orders/:orderId/verify-delivery", async (req, res) => {
             return res.status(400).json({ error: "Invalid delivery code" });
         }
         
-        // ✅ START 5-DAY ESCROW COUNTDOWN FROM DELIVERY CONFIRMATION
+        // ✅ START 7-DAY ESCROW COUNTDOWN FROM DELIVERY CONFIRMATION
         const escrowReleaseDate = new Date();
         escrowReleaseDate.setDate(escrowReleaseDate.getDate() + 7);
         
         console.log(`✅ Delivery confirmed for order #${orderId}`);
         console.log(`   Escrow release date: ${escrowReleaseDate.toISOString()}`);
-        console.log(`   5-day countdown started NOW`);
+        console.log(`   7-day countdown started NOW`);
         
+        const isPod = !!order.is_pay_on_delivery;
         await db.query(
-            `UPDATE physical_orders 
+            `UPDATE physical_orders
              SET order_status = 'delivered',
                  delivered_at = NOW(),
-                 payment_held_until = ?,  // ✅ 5-DAY COUNTDOWN STARTS NOW
+                 payment_held_until = ?,
+                 pod_fee_release_at = ?,
                  delivery_code_used = 1,
                  delivery_code_used_at = NOW()
-             WHERE id = ?`,
-            [escrowReleaseDate, orderId]
+             WHERE id = ? AND order_status = 'shipped'`,
+            [isPod ? null : escrowReleaseDate, isPod ? escrowReleaseDate : null, orderId]
         );
         
         // Add to status history
         await db.query(
             `INSERT INTO order_status_history (order_id, status, notes, created_by, created_at)
-             VALUES (?, 'delivered', 'Buyer confirmed delivery. 5-day escrow countdown started.', ?, NOW())`,
+             VALUES (?, 'delivered', 'Buyer confirmed delivery. 7-day escrow countdown started.', ?, NOW())`,
             [orderId, req.session.user.id]
         );
         
@@ -16911,7 +16886,7 @@ app.post("/api/orders/:orderId/verify-delivery", async (req, res) => {
             orderId,
             'delivery_confirmed',
             '✅ Delivery Confirmed!',
-            `You have confirmed delivery for Order #${orderId}. The 5-day escrow period has started. You have 7 days to request a refund if there are any issues.`
+            `You have confirmed delivery for Order #${orderId}. The 7-day escrow period has started. You have 7 days to request a refund if there are any issues.`
         );
         
         // ✅ CREATE SELLER NOTIFICATION - Delivery confirmed, escrow started
@@ -16920,7 +16895,7 @@ app.post("/api/orders/:orderId/verify-delivery", async (req, res) => {
             orderId,
             'order_update',
             '✅ Delivery Confirmed!',
-            `The buyer has confirmed delivery for Order #${orderId}. The 5-day escrow period has started. Funds will be released to you after 7 days.`
+            `The buyer has confirmed delivery for Order #${orderId}. The 7-day escrow period has started. Funds will be released to you after 7 days.`
         );
         
         // Send email confirmation to buyer
@@ -16967,11 +16942,11 @@ app.post("/api/orders/:orderId/verify-delivery", async (req, res) => {
         
         res.json({
             success: true,
-            message: "Delivery confirmed! 5-day escrow period started.",
+            message: "Delivery confirmed! 7-day escrow period started.",
             order_status: 'delivered',
             escrow_release_date: escrowReleaseDate,
             refund_available_until: escrowReleaseDate,
-            days_until_release: 5,
+            days_until_release: 7,
             seller_earnings: order.seller_earnings,
             platform_fee: order.platform_fee
         });
@@ -17039,7 +17014,7 @@ app.post("/api/orders/:orderId/verify-delivery-seller", async (req, res) => {
             return res.status(400).json({ error: "This delivery code has already been used." });
         }
         
-        // ✅ START 5-DAY ESCROW COUNTDOWN
+        // ✅ START 7-DAY ESCROW COUNTDOWN
        const isPod = !!order.is_pay_on_delivery;
       const releaseDate = new Date();
       releaseDate.setDate(releaseDate.getDate() + 7);
@@ -17069,21 +17044,21 @@ app.post("/api/orders/:orderId/verify-delivery-seller", async (req, res) => {
                     <ul>
                         <li>You have 7 days to request a refund if there are issues</li>
                         <li>After 7 days, funds will be released to the seller</li>
-                        <li>Refund available until: ${escrowReleaseDate.toLocaleDateString()}</li>
+                        <li>Refund available until: ${releaseDate.toLocaleDateString()}</li>
                     </ul>
                 </div>
             </body>
             </html>
         `;
         
-        await sendEmail(order.buyer_email, `Delivery Confirmed - Order #${orderId}`, buyerEmailHtml);
+        sendEmail(order.buyer_email, `Delivery Confirmed - Order #${orderId}`, buyerEmailHtml).catch(() => {});
         
         res.json({
             success: true,
-            message: "Delivery verified! 5-day escrow period started.",
+            message: "Delivery verified! 7-day escrow period started.",
             order_status: 'delivered',
-            escrow_release_date: escrowReleaseDate,
-            days_until_release: 5,
+            escrow_release_date: releaseDate,
+            days_until_release: 7,
             seller_earnings: order.seller_earnings,
             platform_fee: order.platform_fee
         });
@@ -18199,26 +18174,26 @@ app.post("/api/orders/:orderId/status", async (req, res) => {
     }
     
     const order = orderResult[0];
-    const validStatuses = ['processing', 'shipped', 'delivered', 'completed', 'cancelled'];
-    
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({ error: "Invalid status update" });
+    // "delivered" and "completed" are not settable here: delivery needs the
+    // buyer's code, and completion happens when the escrow hold ends.
+    if (!['processing', 'shipped', 'cancelled'].includes(status)) {
+      return res.status(400).json({ error: "You can only mark an order processing, shipped or cancelled. Delivery is confirmed with the buyer's code." });
     }
-    
-    // Update order status
-    let updateFields = `order_status = ?`;
-    const updateParams = [status];
-    
-    if (status === 'completed') {
-      updateFields += `, completed_at = NOW(), funds_released_at = NOW()`;
-    } else if (status === 'cancelled') {
-      updateFields += `, cancelled_at = NOW()`;
-    } else if (status === 'shipped') {
-      updateFields += `, shipped_at = NOW()`;
+    const current = order.order_status;
+    const isPod = !!order.is_pay_on_delivery;
+    if (['delivered', 'completed', 'cancelled', 'refunded', 'refund_requested', 'refund_disputed'].includes(current)) {
+      return res.status(400).json({ error: `This order is ${current} and can't be changed here` });
     }
-    
-    updateParams.push(orderId);
-    await db.query(`UPDATE physical_orders SET ${updateFields} WHERE id = ?`, updateParams);
+    if (status === 'cancelled') {
+      if (order.payment_status === 'paid') {
+        return res.status(400).json({ error: "This order is already paid. It needs a refund, not a cancellation." });
+      }
+    } else if (!isPod && order.payment_status !== 'paid') {
+      return res.status(400).json({ error: "The buyer hasn't paid for this order yet" });
+    }
+
+    const stamp = status === 'cancelled' ? ', cancelled_at = NOW()' : '';
+    await db.query(`UPDATE physical_orders SET order_status = ?${stamp} WHERE id = ?`, [status, orderId]);
     
     // Record status change in history (if table exists)
     try {
@@ -18235,8 +18210,6 @@ app.post("/api/orders/:orderId/status", async (req, res) => {
     const statusMessages = {
       'processing': 'Your order is now being processed',
       'shipped': 'Your order has been shipped!',
-      'delivered': 'Your order has been delivered',
-      'completed': 'Your order has been completed. Thank you!',
       'cancelled': 'Your order has been cancelled'
     };
     
@@ -18291,17 +18264,18 @@ app.post("/api/orders/:orderId/confirm-delivery", async (req, res) => {
       [orderId, req.session.user.id]
     );
     
-    const order = orderResult[0];
+    const order = extractRows(orderResult)[0];
+    if (!order) return res.status(404).json({ error: "Order not found" });
     
     if (order.order_status !== 'shipped') {
       return res.status(400).json({ error: "Order must be shipped first" });
     }
     
-    if (order.delivery_code !== delivery_code) {
+    if (!order.delivery_code || order.delivery_code !== delivery_code) {
       return res.status(400).json({ error: "Invalid delivery code" });
     }
     
-    // ✅ START 5-DAY ESCROW COUNTDOWN FROM DELIVERY CONFIRMATION
+    // ✅ START 7-DAY ESCROW COUNTDOWN FROM DELIVERY CONFIRMATION
     const escrowReleaseDate = new Date();
     escrowReleaseDate.setDate(escrowReleaseDate.getDate() + 7);
     
@@ -18309,15 +18283,16 @@ app.post("/api/orders/:orderId/confirm-delivery", async (req, res) => {
       `UPDATE physical_orders 
        SET order_status = 'delivered',
            delivered_at = NOW(),
-           payment_held_until = ?,  -- 5-day countdown starts NOW
+           payment_held_until = ?,
+           pod_fee_release_at = ?,
            delivery_code_used = 1
        WHERE id = ?`,
-      [escrowReleaseDate, orderId]
+      [order.is_pay_on_delivery ? null : escrowReleaseDate, order.is_pay_on_delivery ? escrowReleaseDate : null, orderId]
     );
     
     res.json({
       success: true,
-      message: "Delivery confirmed! 5-day escrow period started.",
+      message: "Delivery confirmed! 7-day escrow period started.",
       escrow_release_date: escrowReleaseDate,
       seller_earnings: order.seller_earnings,
       platform_fee: order.platform_fee
@@ -18700,108 +18675,6 @@ app.post("/api/physical-orders/:orderId/get-payment-link", async (req, res) => {
 });
 
 
-// Update order status (for sellers) - WITHOUT shipped_at
-app.post("/api/orders/:orderId/status", async (req, res) => {
-  try {
-    if (!req.session.user) {
-      return res.status(401).json({ error: "Please login" });
-    }
-    
-    const orderId = req.params.orderId;
-    const { status, notes } = req.body;
-    
-    // Verify order ownership
-    const orderResult = await db.query(
-      `SELECT o.*, u.email as buyer_email, u.username as buyer_name
-       FROM physical_orders o
-       LEFT JOIN users u ON o.buyer_id = u.id
-       WHERE o.id = ? AND o.seller_id = ?`,
-      [orderId, req.session.user.id]
-    );
-    
-    if (!orderResult || orderResult.length === 0) {
-      return res.status(404).json({ error: "Order not found or you don't have permission" });
-    }
-    
-    const order = orderResult[0];
-    const validStatuses = ['processing', 'shipped', 'delivered', 'completed', 'cancelled'];
-    
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({ error: "Invalid status update" });
-    }
-    
-    // Update order status - REMOVED shipped_at
-    let updateFields = `order_status = ?`;
-    const updateParams = [status];
-    
-    if (status === 'completed') {
-      updateFields += `, completed_at = NOW(), funds_released_at = NOW()`;
-    } else if (status === 'cancelled') {
-      updateFields += `, cancelled_at = NOW()`;
-    }
-    // REMOVED: else if (status === 'shipped') { updateFields += `, shipped_at = NOW()`; }
-    
-    updateParams.push(orderId);
-    await db.query(`UPDATE physical_orders SET ${updateFields} WHERE id = ?`, updateParams);
-    
-    // Record status change in history (if table exists)
-    try {
-      await db.query(
-        `INSERT INTO order_status_history (order_id, status, notes, created_by, created_at)
-         VALUES (?, ?, ?, ?, NOW())`,
-        [orderId, status, notes || null, req.session.user.id]
-      );
-    } catch (historyErr) {
-      console.log('History table not available yet');
-    }
-    
-    // Send email notification to buyer
-    const statusMessages = {
-      'processing': 'Your order is now being processed',
-      'shipped': 'Your order has been shipped!',
-      'delivered': 'Your order has been delivered',
-      'completed': 'Your order has been completed. Thank you!',
-      'cancelled': 'Your order has been cancelled'
-    };
-    
-    const emailHtml = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Order Status Update - Core Insight</title>
-        <style>
-          body { font-family: Arial, sans-serif; background: #0a192f; color: #e6f1ff; padding: 20px; }
-          .container { max-width: 600px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 30px; }
-          .status-badge { display: inline-block; padding: 8px 16px; border-radius: 20px; background: #3b82f6; color: white; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h1>Order #${orderId} Status Update</h1>
-          <p>Hello ${order.buyer_name || 'Valued Customer'},</p>
-          <div class="status-badge">${statusMessages[status] || `Status: ${status}`}</div>
-          ${notes ? `<p><strong>Notes from seller:</strong> ${notes}</p>` : ''}
-          <p>You can track your order here: <a href="https://coreinsightmarket.com/order-tracking.html?orderId=${orderId}">Track Order</a></p>
-        </div>
-      </body>
-      </html>
-    `;
-    
-    await sendEmail(order.buyer_email, `Order #${orderId} Status Update`, emailHtml);
-    
-    res.json({
-      success: true,
-      message: `Order status updated to ${status}`,
-      order_id: orderId,
-      new_status: status
-    });
-    
-  } catch (err) {
-    console.error("❌ Status update error:", err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // Mark order as completed and release funds (automatic after 7 days or manual by admin)
 app.post("/api/orders/:orderId/release-funds", async (req, res) => {
   try {
@@ -18919,7 +18792,7 @@ app.get("/api/orders/:orderId/delivery-code-status", async (req, res) => {
     const orderId = req.params.orderId;
     
     const orderResult = await db.query(
-      `SELECT o.delivery_code, o.delivery_code_sent_at, o.order_status,
+      `SELECT o.buyer_id, o.delivery_code, o.delivery_code_sent_at, o.order_status,
               dc.status as code_status, dc.used_at
        FROM physical_orders o
        LEFT JOIN delivery_codes dc ON o.id = dc.order_id
@@ -18935,6 +18808,7 @@ app.get("/api/orders/:orderId/delivery-code-status", async (req, res) => {
     
     res.json({
       success: true,
+      buyer_id: order.buyer_id,
       has_delivery_code: !!order.delivery_code,
       delivery_code: order.delivery_code,
       code_sent_at: order.delivery_code_sent_at,
@@ -18952,40 +18826,11 @@ app.get("/api/orders/:orderId/delivery-code-status", async (req, res) => {
 // Direct payment verification endpoint (bypasses server-side API call)
 app.post("/api/verify-physical-payment-direct", async (req, res) => {
   try {
-    if (!req.session.user) {
-      return res.status(401).json({ error: "Please login" });
-    }
-    
+    if (!req.session.user) return res.status(401).json({ error: "Please login" });
     const { transaction_id, order_id, tx_ref } = req.body;
-    
-    // Verify with Flutterwave using the transaction ID
-    const response = await axios.get(
-      `https://api.flutterwave.com/v3/transactions/${transaction_id}/verify`,
-      {
-        headers: { Authorization: `Bearer ${process.env.FLW_SECRET_KEY}` }
-      }
-    );
-    
-    if (response.data.status === "success" && response.data.data.status === "successful") {
-      const transaction = response.data.data;
-      const amount = transaction.amount;
-      
-      // Update order status
-      await db.query(
-        `UPDATE physical_orders 
-         SET payment_status = 'paid',
-             order_status = 'paid',
-             payment_collected_at = NOW(),
-             payment_held_until = DATE_ADD(NOW(), INTERVAL 5 DAY),
-             transaction_ref = ?
-         WHERE id = ?`,
-        [tx_ref, order_id]
-      );
-      
-      res.json({ success: true, message: "Payment verified successfully" });
-    } else {
-      res.status(400).json({ success: false, message: "Payment verification failed" });
-    }
+    const result = await markOrderPaid(order_id, transaction_id || tx_ref);
+    if (!result.ok) return res.status(result.code).json({ success: false, message: result.error });
+    res.json({ success: true, message: "Payment verified successfully" });
   } catch (err) {
     console.error("❌ Payment verification error:", err);
     res.status(500).json({ error: err.message });
@@ -19030,32 +18875,10 @@ app.get("/api/unified-verify/:reference", async (req, res) => {
         } 
         else if (reference.startsWith('ORD_')) {
             // Physical product payment
-            const response = await axios.get(
-                `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${reference}`,
-                { headers: { Authorization: `Bearer ${process.env.FLW_SECRET_KEY}` } }
-            );
-            
-            if (response.data.status === "success" && response.data.data.status === "successful") {
-                const transaction = response.data.data;
-                const orderId = transaction.meta?.order_id;
-                const amount = transaction.amount;
-                const escrowReleaseDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
-                
-                await db.query(
-                    `UPDATE physical_orders 
-                     SET payment_status = 'paid',
-                         order_status = 'paid',
-                         payment_collected_at = NOW(),
-                         payment_held_until = ?,
-                         transaction_ref = ?
-                     WHERE id = ?`,
-                    [escrowReleaseDate, reference, orderId]
-                );
-                
-                res.json({ status: "success", type: "product", order_id: orderId, amount: amount });
-            } else {
-                res.json({ status: "failed", type: "product" });
-            }
+            const orderId = (reference.match(/^ORD_(\d+)_/) || [])[1];
+            const result = orderId ? await markOrderPaid(orderId, reference) : { ok: false };
+            if (result.ok) res.json({ status: "success", type: "product", order_id: Number(orderId), amount: Number(result.order.total_amount) });
+            else res.json({ status: "failed", type: "product" });
         }
         else {
             res.status(400).json({ error: "Unknown payment type" });

@@ -1,4 +1,3 @@
-
 /* -------------------------- 1. GLOBAL STATE -------------------------- */
 let userCurrency = 'USD';
 let exchangeRates = {};
@@ -192,6 +191,13 @@ async function loadUser() {
     const headerAuthButtons = document.getElementById('headerAuthButtons');
     const notifBtn = document.getElementById('notifBtn');
     const adminNavLink = document.getElementById('adminNavLink');
+
+    const mobileAuth = document.querySelector('.mobile-auth-buttons');
+    if (mobileAuth) {
+      mobileAuth.innerHTML = user
+        ? '<a href="#" class="btn-login" onclick="logout(); return false;">Logout</a>'
+        : '<a href="login.html" class="btn-login">Login</a><a href="signup.html" class="btn-signup">Sign Up</a>';
+    }
 
     if (user) {
       headerAuthButtons.innerHTML = `
@@ -609,7 +615,7 @@ function bylineBlockHTML(course) {
   return `
     <div class="byline__avatar">${getInitials(course.author)}</div>
     <div class="byline__info">
-      <a href="profile.html?user=${course.user_id}" class="byline__name">${course.safeAuthor || 'Core Insight'}</a>
+      <a href="profile.html?user=${course.user_id}" class="byline__name">${course.safeAuthor || 'Core Insight Market'}</a>
       <span class="byline__meta ${rep.tier}">${rep.label}</span>
     </div>
     ${(!isSelf && course.safeAuthor) ? `<button type="button" class="follow-btn" data-follow-id="${course.user_id}" onclick="toggleFollow(${course.user_id})">${followedAuthorIds.has(course.user_id) ? 'Following' : 'Follow'}</button>` : ''}
@@ -671,6 +677,9 @@ if (course.isFree) {
   // Hovering the thumbnail always gives the best available action: full
   // playback if owned, a free preview if one exists, else the details modal.
   let playOverlay = '';
+  const previewBtn = course.preview_url
+    ? `<button type="button" class="card-preview-btn" onclick="watchPreview(${course.id})"><i class="fas fa-circle-play"></i> Preview</button>`
+    : '';
   if (course.isVideo) {
     playOverlay = `<button class="preview-play" onclick="handleCardPlayClick(${course.id})" aria-label="Play"><i class="fas fa-play"></i></button>`;
   }
@@ -696,12 +705,13 @@ if (currentUser && currentUser.role === 'admin' && course.user_id !== Number(cur
   return `
     <article class="course-card" data-course-id="${course.id}">
       <div class="course-card__media">
-        <img src="${course.thumbnailSrc}" alt="${course.safeTitle}" loading="lazy" onerror="this.onerror=null;this.src='https://placehold.co/400x220/f0ece0/2b2b28?text=Course&font=montserrat'">
+        <img src="${course.thumbnailSrc}" alt="${course.safeTitle}" loading="lazy" onclick="handleCardPlayClick(${course.id})" onerror="this.onerror=null;this.src='https://placehold.co/400x220/f0ece0/2b2b28?text=Course&font=montserrat'">
         <span class="format-icon"><i class="fas ${getFormatIcon(course.content_type, course.isVideo)}"></i></span>
         <button class="bookmark-btn ${bookmarkedIds.has(course.id) ? 'is-saved' : ''}" data-bookmark-id="${course.id}" onclick="toggleBookmark(${course.id})" aria-label="Save">
           <i class="${bookmarkedIds.has(course.id) ? 'fas' : 'far'} fa-bookmark"></i>
         </button>
         ${playOverlay}
+        ${previewBtn}
         ${progressRail}
       </div>
       <div class="course-card__body">
@@ -756,7 +766,10 @@ function renderFeaturedSpotlight() {
   const cta = primaryCtaFor(spotlight);
 
   card.innerHTML = `
-    <div class="featured-card__thumb"><img src="${spotlight.thumbnailSrc}" alt="${spotlight.safeTitle}"></div>
+    <div class="featured-card__thumb">
+      <img src="${spotlight.thumbnailSrc}" alt="${spotlight.safeTitle}" onclick="handleCardPlayClick(${spotlight.id})">
+      ${spotlight.isVideo ? `<button type="button" class="preview-play" onclick="handleCardPlayClick(${spotlight.id})" aria-label="Play"><i class="fas fa-play"></i></button>` : ''}
+    </div>
     <div class="featured-card__body">
       <span class="eyebrow">${eyebrow ? `<span class="category-dot" style="background:${eyebrow.color}"></span>${escapeHtml(eyebrow.label)}` : escapeHtml(getFormatLabel(spotlight.content_type, spotlight.isVideo))}</span>
       <h3>${spotlight.safeTitle}</h3>
@@ -765,6 +778,7 @@ function renderFeaturedSpotlight() {
       <div class="featured-card__footer">
         ${priceHtml}
         <button class="btn-primary btn-inline" onclick="${cta.onclick}">${cta.label}</button>
+        ${spotlight.preview_url ? `<button type="button" class="btn-secondary btn-inline" onclick="watchPreview(${spotlight.id})"><i class="fas fa-play"></i> Preview</button>` : ''}
       </div>
     </div>`;
   updateAllPrices();
@@ -954,7 +968,7 @@ async function shareCourse(courseId) {
   const course = allCourses.find(c => c.id === courseId);
   if (!course) return;
   const shareUrl = `${location.origin}${location.pathname}?course=${courseId}`;
-  const shareData = { title: course.title, text: `Check out "${course.title}" on Core Insight`, url: shareUrl };
+  const shareData = { title: course.title, text: `Check out "${course.title}" on Core Insight Market`, url: shareUrl };
   try {
     if (navigator.share) {
       await navigator.share(shareData);
@@ -991,9 +1005,12 @@ function renderRecentlyViewed() {
 /* Direct file URLs get a native <video> element; YouTube/Vimeo links get
    embedded via iframe. Playback happens in place inside the modal — nothing
    downloads or opens a new tab. */
+const IMAGE_URL = /\.(jpe?g|png|gif|webp)(\?.*)?$|\/\/i\.ibb\.co\//i;
+
 function buildPlayerHTML(url) {
+  if (url && IMAGE_URL.test(url)) return `<img src="${escapeHtml(url)}" alt="Preview" style="width:100%;height:100%;object-fit:contain;">`;
   if (!url) return '<div class="stub-note" style="height:100%;display:flex;align-items:center;justify-content:center;">Video unavailable.</div>';
-  const yt = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/);
+  const yt = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/shorts\/)([\w-]{11})/);
   if (yt) return `<iframe width="100%" height="100%" style="border:0;display:block;" src="https://www.youtube.com/embed/${yt[1]}?autoplay=1" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
   const vimeo = url.match(/vimeo\.com\/(\d+)/);
   if (vimeo) return `<iframe width="100%" height="100%" style="border:0;display:block;" src="https://player.vimeo.com/video/${vimeo[1]}?autoplay=1" allow="autoplay; fullscreen" allowfullscreen></iframe>`;
@@ -1056,10 +1073,10 @@ function buildModalFooterHTML(course) {
       buttons.push(`<button type="button" class="btn-primary" onclick="${cta.onclick}"><i class="fas ${cta.icon}"></i> ${cta.label}</button>`);
     }
   } else {
-    if (course.isVideo && course.preview_url) {
-      buttons.push(`<button type="button" class="btn-secondary" onclick="watchPreview(${course.id})"><i class="fas fa-play"></i> Free Preview</button>`);
-    }
     buttons.push(`<button type="button" class="btn-primary" onclick="initiatePayment(${course.id})">Enroll Now</button>`);
+  }
+  if (course.preview_url) {
+    buttons.unshift(`<button type="button" class="btn-secondary" onclick="watchPreview(${course.id})"><i class="fas fa-play"></i> Preview</button>`);
   }
   return `<div>${priceHtml}</div><div class="modal-preview__footer-actions">${buttons.join('')}</div>`;
 }
@@ -1076,7 +1093,7 @@ function openPreviewModal(courseId, opts = {}) {
   if (course.level) eyebrowParts.push(escapeHtml(course.level));
 
   const mediaEl = document.getElementById('previewMedia');
-  if (opts.autoplay && course.isVideo) {
+  if (opts.autoplay && (course.isVideo || opts.source === 'preview')) {
     const url = opts.source === 'preview' ? course.preview_url : (course.file_url || course.download_url);
     mediaEl.innerHTML = buildPlayerHTML(url);
   } else {
@@ -1119,7 +1136,7 @@ function openPreviewModal(courseId, opts = {}) {
   if (course.updated_at) metaGridBits.push(`<div><strong>${new Date(course.updated_at).toLocaleDateString()}</strong>Last updated</div>`);
 
   const related = getRelatedCourses(course, 4);
-  const hasFreePreview = course.isVideo && course.preview_url && !course.hasAccess;
+  const hasFreePreview = course.preview_url && !course.hasAccess;
 
   document.getElementById('previewOverview').innerHTML = `
     ${hasFreePreview ? `<p class="stub-note" style="text-align:left;background:var(--color-blue-soft);color:var(--color-charcoal);"><i class="fas fa-circle-play" style="color:var(--color-blue);"></i> A free preview is available — see what you'll get before you pay.</p>` : ''}
@@ -1276,6 +1293,8 @@ function validateWizardStep(step) {
   if (step === 2) {
     if (!document.getElementById('wizThumbnail').files[0]) { showToast('Please upload a cover/thumbnail image.', 'error'); return false; }
     if (!document.getElementById('wizFile').files[0]) { showToast('Please upload a file.', 'error'); return false; }
+    const link = document.getElementById('wizPreviewUrl').value.trim();
+    if (link && !/^https?:\/\//i.test(link)) { showToast('The preview link must start with http:// or https://', 'error'); return false; }
     return true;
   }
 if (step === 3) {
@@ -1340,8 +1359,7 @@ function setupBookTypeSelector() {
   });
 }
 
-/* Pages/Language show for book-like types; Preview Video URL shows only
-   for the video type. */
+/* Pages/Language show for book-like types. */
 function setupContentTypeConditionalFields() {
   const radios = document.querySelectorAll('input[name="content_type"]');
   const bookLikeTypes = ['book', 'ebook', 'guide', 'document', 'presentation', 'template', 'worksheet'];
@@ -1350,7 +1368,6 @@ function setupContentTypeConditionalFields() {
     const value = checked ? checked.value : 'video';
     document.getElementById('wizPagesGroup').hidden = !bookLikeTypes.includes(value);
     document.getElementById('wizLanguageGroup').hidden = !bookLikeTypes.includes(value);
-    document.getElementById('wizPreviewGroup').hidden = value !== 'video';
   }
   radios.forEach(r => r.addEventListener('change', update));
   update();
@@ -1374,6 +1391,89 @@ function setupImagePreview() {
       reader.readAsDataURL(file);
     }
   });
+}
+
+/* Preview: uploading a file is the main way; an existing video or a link are
+   the alternatives. Only one source is active at a time. */
+let previewMode = 'upload';
+let previewObjectUrl = null;
+
+function showWizardPreview(html) {
+  const box = document.getElementById('wizPreviewBox');
+  box.innerHTML = html;
+  box.hidden = !html;
+  document.getElementById('wizPreviewClear').hidden = !html;
+}
+
+function setPreviewMode(mode) {
+  previewMode = mode;
+  if (mode !== 'link') document.getElementById('wizPreviewUrl').value = '';
+  if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
+  if (mode !== 'upload') {
+    document.getElementById('wizPreviewFile').value = '';
+    document.getElementById('wizPreviewFileName').textContent = 'Upload a preview image or video (max 100MB)';
+  }
+  document.getElementById('wizExistingWrap').hidden = mode !== 'existing';
+  document.getElementById('wizLinkWrap').hidden = mode !== 'link';
+  document.querySelectorAll('[data-alt]').forEach(b => b.classList.toggle('active', b.dataset.alt === mode));
+  showWizardPreview('');
+}
+
+function resetWizardPreview() {
+  document.getElementById('wizPreviewUrl').value = '';
+  document.getElementById('wizExistingVideo').value = '';
+  setPreviewMode('upload');
+}
+
+function setupPreviewPicker() {
+  const fileInput = document.getElementById('wizPreviewFile');
+  const select = document.getElementById('wizExistingVideo');
+  const link = document.getElementById('wizPreviewUrl');
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files[0];
+    if (!file) { resetWizardPreview(); return; }
+    if (file.size > 100 * 1024 * 1024) {
+      showToast('Preview must be under 100MB.', 'error');
+      resetWizardPreview();
+      return;
+    }
+    setPreviewMode('upload');
+    document.getElementById('wizPreviewFileName').textContent = file.name;
+    previewObjectUrl = URL.createObjectURL(file);
+    showWizardPreview(file.type.startsWith('image/')
+      ? `<img src="${previewObjectUrl}" alt="Preview">`
+      : `<video controls playsinline src="${previewObjectUrl}"></video>`);
+  });
+
+  document.querySelectorAll('[data-alt]').forEach(btn => btn.addEventListener('click', () => {
+    setPreviewMode(btn.dataset.alt);
+    if (btn.dataset.alt === 'existing') {
+      const mine = allCourses.filter(c => c.isOwner && c.isVideo && c.file_url);
+      select.innerHTML = mine.length
+        ? '<option value="">Select one of your videos…</option>' + mine.map(c => `<option value="${escapeHtml(c.file_url)}">${c.safeTitle}</option>`).join('')
+        : '<option value="">You have no uploaded videos yet</option>';
+    }
+  }));
+
+  const show = url => showWizardPreview(/^https?:\/\//i.test(url) ? buildPlayerHTML(url).replace('?autoplay=1', '').replace(' autoplay style', ' style') : '');
+  select.addEventListener('change', () => show(select.value));
+  link.addEventListener('change', () => show(link.value.trim()));
+  document.getElementById('wizPreviewClear').addEventListener('click', resetWizardPreview);
+}
+
+/* Returns the preview URL to save, uploading the chosen file first if needed. */
+async function getPreviewUrl() {
+  if (previewMode === 'existing') return document.getElementById('wizExistingVideo').value;
+  if (previewMode === 'link') return document.getElementById('wizPreviewUrl').value.trim();
+  const file = document.getElementById('wizPreviewFile').files[0];
+  if (!file) return '';
+  const data = new FormData();
+  data.append('preview', file);
+  const res = await fetch('/api/courses/preview-upload', { method: 'POST', body: data });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.url) throw new Error(result.error || 'Preview upload failed');
+  return result.url;
 }
 
 function handleSaveDraft() {
@@ -1413,9 +1513,6 @@ document.getElementById('uploadForm')?.addEventListener('submit', async (e) => {
   if (pages) formData.append('page_count', pages);
   const language = document.getElementById('wizLanguage').value;
   if (language) formData.append('language', language);
-  const previewUrl = document.getElementById('wizPreviewUrl').value.trim();
-  if (previewUrl) formData.append('preview_url', previewUrl);
-
   const contentType = document.querySelector('input[name="content_type"]:checked');
   if (contentType) formData.append('content_type', contentType.value);
 
@@ -1431,8 +1528,12 @@ document.getElementById('uploadForm')?.addEventListener('submit', async (e) => {
     if (price && parseFloat(price) > 0) formData.append('price', price);
   }
 
+  const publishButton = document.getElementById('wizardPublishBtn');
   try {
     showLoading();
+    publishButton.disabled = true;
+    const previewUrl = await getPreviewUrl();
+    if (previewUrl) formData.append('preview_url', previewUrl);
     const response = await fetch('/api/courses', { method: 'POST', body: formData });
     const result = await response.json();
 
@@ -1440,6 +1541,7 @@ document.getElementById('uploadForm')?.addEventListener('submit', async (e) => {
       showToast('✅ Published successfully!', 'success');
       document.getElementById('uploadForm').reset();
       document.getElementById('thumbnailPreview').innerHTML = '';
+      resetWizardPreview();
       closeUploadModal();
       loadCourses();
     } else if (result.verification_required) {
@@ -1450,8 +1552,9 @@ document.getElementById('uploadForm')?.addEventListener('submit', async (e) => {
     }
   } catch (error) {
     console.error('Upload error:', error);
-    showToast('❌ Upload failed. Please check your connection.', 'error');
+    showToast('❌ ' + (error.message || 'Upload failed. Please check your connection.'), 'error');
   } finally {
+    publishButton.disabled = false;
     hideLoading();
   }
 });
@@ -1723,6 +1826,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupBookTypeSelector();
   setupContentTypeConditionalFields();
   setupImagePreview();
+  setupPreviewPicker();
   checkPendingPayment();
 
   document.getElementById('preferencesBtn').addEventListener('click', togglePreferences);

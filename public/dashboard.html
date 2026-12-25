@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Seller Dashboard | Core Insight</title>
+<title>Seller Dashboard | Core Insight Market</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <style>
@@ -132,13 +132,9 @@ a { color:var(--blue); }
 </head>
 <body>
 
-  <span class="sr-only" aria-hidden="true">
-    بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ - In the name of Allah, the Most Gracious, the Most Merciful
-  </span>
-
   <header class="dashboard-header">
     <div class="header-brand">
-      <img src="https://i.pinimg.com/736x/27/7a/12/277a1257f00946e8337c57ac43c9b700.jpg" alt="Core Insight">
+      <img src="https://i.pinimg.com/736x/27/7a/12/277a1257f00946e8337c57ac43c9b700.jpg" alt="Core Insight Market">
       <h2><i class="fas fa-store"></i> <span>Seller Dashboard</span></h2>
     </div>
     <button class="refresh-btn" onclick="location.reload()">
@@ -222,8 +218,9 @@ a { color:var(--blue); }
     </div>
   </div>
 
+  <!-- بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ -->
   <div class="brand-watermark">
-    <i class="fas fa-gem"></i> Core Insight Marketplace · Where everyone is welcomed
+    <i class="fas fa-gem"></i> Core Insight Market · Where everyone is welcomed
   </div>
 
   <script>
@@ -237,6 +234,11 @@ a { color:var(--blue); }
       const modalBody = document.getElementById('modalBody');
 
       // ----- helpers -----
+      // Buyers type their own name, address etc., so never insert it as raw HTML
+      function esc(value) {
+        return String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+      }
+
       function getStatusClass(status) {
         if (!status) return 'pending';
         if (status === 'pending_seller_approval' || status === 'pending') return 'pending';
@@ -330,11 +332,14 @@ a { color:var(--blue); }
               </tr>
             `;
             allOrders = [];
+            document.getElementById('statProductPending').textContent = 0;
             return;
           }
 
           // store for modal
           allOrders = data.orders;
+          document.getElementById('statProductPending').textContent =
+            data.orders.filter(o => o.order_status === 'pending_seller_approval').length;
 
           // build table rows
           ordersTbody.innerHTML = data.orders.map(order => {
@@ -350,7 +355,7 @@ a { color:var(--blue); }
             return `
               <tr>
                 <td><span style="font-weight: 500;">#${order.id}</span></td>
-                <td>${order.product_name || 'Product'}</td>
+                <td>${esc(order.product_name || 'Product')}</td>
                 <td>${order.quantity || 1}</td>
                 <td>${formatCurrency(order.total_amount)}</td>
                 <td><span class="status ${statusClass}">${displayStatus}</span></td>
@@ -367,7 +372,7 @@ a { color:var(--blue); }
                 <div class="error-message">
                   <i class="fas fa-exclamation-triangle"></i><br>
                   <strong style="font-size: 1.1rem;">Error loading orders</strong><br>
-                  <span style="color: #fca5a5;">${err.message}</span><br>
+                  <span style="color: #fca5a5;">${esc(err.message)}</span><br>
                   <button class="btn" onclick="loadOrders()" style="margin-top: 1rem; background: #3b82f6; color: white; padding: 0.6rem 1.6rem;">
                     <i class="fas fa-sync-alt"></i> Retry
                   </button>
@@ -423,7 +428,7 @@ a { color:var(--blue); }
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Product</div>
-            <div class="order-detail-value">${order.product_name || 'N/A'}</div>
+            <div class="order-detail-value">${esc(order.product_name || 'N/A')}</div>
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Quantity</div>
@@ -445,19 +450,19 @@ a { color:var(--blue); }
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Customer Name</div>
-            <div class="order-detail-value">${order.customer_name || 'N/A'}</div>
+            <div class="order-detail-value">${esc(order.customer_name || 'N/A')}</div>
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Customer Email</div>
-            <div class="order-detail-value">${order.customer_email || 'N/A'}</div>
+            <div class="order-detail-value">${esc(order.customer_email || 'N/A')}</div>
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Delivery Phone</div>
-            <div class="order-detail-value">${order.delivery_phone || 'N/A'}</div>
+            <div class="order-detail-value">${esc(order.delivery_phone || 'N/A')}</div>
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Shipping Address</div>
-            <div class="order-detail-value">${order.shipping_address || 'N/A'}</div>
+            <div class="order-detail-value">${esc(order.shipping_address || 'N/A')}</div>
           </div>
           <div class="order-detail-row">
             <div class="order-detail-label">Order Date</div>
@@ -534,14 +539,6 @@ a { color:var(--blue); }
         } catch (e) { /* non-fatal */ }
         document.getElementById('statServiceActive').textContent = serviceOrders.length;
 
-        // Pending physical product orders — reuses the same data
-        // loadOrders() below already fetches for the table, so just
-        // count "pending" status rows once that's populated.
-        setTimeout(() => {
-          const pendingRows = document.querySelectorAll('#ordersList .status.pending').length;
-          document.getElementById('statProductPending').textContent = pendingRows;
-        }, 600);
-
         renderAttentionList(podOrders, serviceOrders);
       }
 
@@ -552,7 +549,7 @@ a { color:var(--blue); }
         podOrders.forEach(o => {
           items.push({
             badge: 'POD', badgeClass: 'pod',
-            title: `${o.product_name || 'Product'} × ${o.quantity || 1} — needs accept/reject`,
+            title: `${esc(o.product_name || 'Product')} × ${esc(o.quantity || 1)} — needs accept/reject`,
             amount: `$${Number(o.pod_fee_amount || 0).toFixed(2)} fee`,
             link: 'profile.html?tab=wallet',
           });
@@ -563,7 +560,7 @@ a { color:var(--blue); }
             const statusLabel = { payment_pending: 'awaiting payment', client_review: 'awaiting client review', travelling: 'awaiting arrival confirmation' }[o.status] || o.status;
             items.push({
               badge: 'Service', badgeClass: 'service',
-              title: `${o.title || 'Service order'} — ${statusLabel}`,
+              title: `${esc(o.title || 'Service order')} — ${statusLabel}`,
               amount: `$${Number(o.agreed_price || 0).toFixed(2)}`,
               link: 'services.html#myOrdersTab',
             });
